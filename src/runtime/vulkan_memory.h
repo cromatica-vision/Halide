@@ -267,6 +267,10 @@ void *VulkanMemoryAllocator::map(void *user_context, MemoryRegion *region) {
     }
 
     MemoryRegion *owner = owner_of(user_context, region);
+    if (owner->is_external) {
+        error(user_context) << "VulkanMemoryAllocator: Unable to map a wrapped external region!\n";
+        return nullptr;
+    }
     RegionAllocator *region_allocator = RegionAllocator::find_allocator(user_context, owner);
     if (region_allocator == nullptr) {
         error(user_context) << "VulkanMemoryAllocator: Unable to map region! Invalid region allocator handle!\n";
@@ -321,6 +325,10 @@ int VulkanMemoryAllocator::unmap(void *user_context, MemoryRegion *region) {
     }
 
     MemoryRegion *owner = owner_of(user_context, region);
+    if (owner->is_external) {
+        error(user_context) << "VulkanMemoryAllocator: Unable to unmap a wrapped external region!\n";
+        return halide_error_code_internal_error;
+    }
     RegionAllocator *region_allocator = RegionAllocator::find_allocator(user_context, owner);
     if (region_allocator == nullptr) {
         error(user_context) << "VulkanMemoryAllocator: Unable to unmap region! Invalid region allocator handle!\n";
@@ -360,17 +368,19 @@ MemoryRegion *VulkanMemoryAllocator::create_crop(void *user_context, MemoryRegio
     }
 
     MemoryRegion *owner = owner_of(user_context, region);
-    RegionAllocator *region_allocator = RegionAllocator::find_allocator(user_context, owner);
-    if (region_allocator == nullptr) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to unmap region! Invalid region allocator handle!\n";
-        return nullptr;  // NOTE: caller must handle nullptr
-    }
+    if (!owner->is_external) {
+        RegionAllocator *region_allocator = RegionAllocator::find_allocator(user_context, owner);
+        if (region_allocator == nullptr) {
+            error(user_context) << "VulkanMemoryAllocator: Unable to unmap region! Invalid region allocator handle!\n";
+            return nullptr;  // NOTE: caller must handle nullptr
+        }
 
-    // increment usage count
-    int error_code = region_allocator->retain(this, owner);
-    if (error_code != halide_error_code_success) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to crop region! Failed to retain memory region!\n";
-        return nullptr;  // NOTE: caller must handle nullptr
+        // increment usage count
+        int error_code = region_allocator->retain(this, owner);
+        if (error_code != halide_error_code_success) {
+            error(user_context) << "VulkanMemoryAllocator: Unable to crop region! Failed to retain memory region!\n";
+            return nullptr;  // NOTE: caller must handle nullptr
+        }
     }
 
     // create a new region to return, and copy all the other region's properties
@@ -403,17 +413,19 @@ int VulkanMemoryAllocator::destroy_crop(void *user_context, MemoryRegion *region
     }
 
     MemoryRegion *owner = owner_of(user_context, region);
-    RegionAllocator *region_allocator = RegionAllocator::find_allocator(user_context, owner);
-    if (region_allocator == nullptr) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to destroy crop region! Invalid region allocator handle!\n";
-        return halide_error_code_internal_error;
-    }
+    if (!owner->is_external) {
+        RegionAllocator *region_allocator = RegionAllocator::find_allocator(user_context, owner);
+        if (region_allocator == nullptr) {
+            error(user_context) << "VulkanMemoryAllocator: Unable to destroy crop region! Invalid region allocator handle!\n";
+            return halide_error_code_internal_error;
+        }
 
-    // decrement usage count
-    int error_code = region_allocator->release(this, owner);
-    if (error_code != halide_error_code_success) {
-        error(user_context) << "VulkanBlockAllocator: Unable to destroy crop region! Region allocator failed to release memory region!\n";
-        return error_code;
+        // decrement usage count
+        int error_code = region_allocator->release(this, owner);
+        if (error_code != halide_error_code_success) {
+            error(user_context) << "VulkanBlockAllocator: Unable to destroy crop region! Region allocator failed to release memory region!\n";
+            return error_code;
+        }
     }
 
     // discard the copied region struct
@@ -435,6 +447,37 @@ MemoryRegion *VulkanMemoryAllocator::owner_of(void *user_context, MemoryRegion *
     }
 }
 
+ALWAYS_INLINE uint64_t vk_external_byte_offset(const MemoryRegion *owner) {
+    return owner->is_external ? owner->allocation.offset : 0;
+}
+
+// A wrapped external VkBuffer: the region and the VkBuffer it points to live
+// in one runtime allocation, so the handle reads as a VkBuffer * like an
+// allocator-owned region's. No Vulkan context is needed to create or free it.
+struct VulkanExternalRegion {
+    MemoryRegion region;
+    VkBuffer buffer;
+};
+
+ALWAYS_INLINE MemoryRegion *vk_create_external_region(VkBuffer buffer, size_t offset, size_t size) {
+    VulkanExternalRegion *external = reinterpret_cast<VulkanExternalRegion *>(malloc(sizeof(VulkanExternalRegion)));
+    if (external == nullptr) {
+        return nullptr;
+    }
+    memset(external, 0, sizeof(VulkanExternalRegion));
+    external->buffer = buffer;
+    external->region.handle = &external->buffer;
+    external->region.allocation.offset = offset;
+    external->region.allocation.size = size;
+    external->region.is_owner = true;
+    external->region.is_external = true;
+    return &external->region;
+}
+
+ALWAYS_INLINE void vk_destroy_external_region(MemoryRegion *region) {
+    free(reinterpret_cast<VulkanExternalRegion *>(region));
+}
+
 int VulkanMemoryAllocator::release(void *user_context, MemoryRegion *region) {
 #if defined(HL_VK_DEBUG_MEM)
     debug(nullptr) << "VulkanMemoryAllocator: Releasing region ("
@@ -450,6 +493,10 @@ int VulkanMemoryAllocator::release(void *user_context, MemoryRegion *region) {
     if (block_allocator == nullptr) {
         error(user_context) << "VulkanMemoryAllocator: Unable to release region! Invalid block allocator!\n";
         return halide_error_code_generic_error;
+    }
+    if (owner_of(user_context, region)->is_external) {
+        error(user_context) << "VulkanMemoryAllocator: Unable to release a wrapped external region!\n";
+        return halide_error_code_internal_error;
     }
     return block_allocator->release(this, region);
 }
@@ -470,6 +517,10 @@ int VulkanMemoryAllocator::reclaim(void *user_context, MemoryRegion *region) {
         error(user_context) << "VulkanMemoryAllocator: Unable to reclaim region! Invalid block allocator!\n";
         return halide_error_code_generic_error;
     }
+    if (owner_of(user_context, region)->is_external) {
+        error(user_context) << "VulkanMemoryAllocator: Unable to reclaim a wrapped external region!\n";
+        return halide_error_code_internal_error;
+    }
     return block_allocator->reclaim(this, region);
 }
 
@@ -488,6 +539,10 @@ int VulkanMemoryAllocator::retain(void *user_context, MemoryRegion *region) {
     if (block_allocator == nullptr) {
         error(user_context) << "VulkanMemoryAllocator: Unable to retain region! Invalid block allocator!\n";
         return halide_error_code_generic_error;
+    }
+    if (owner_of(user_context, region)->is_external) {
+        error(user_context) << "VulkanMemoryAllocator: Unable to retain a wrapped external region!\n";
+        return halide_error_code_internal_error;
     }
     return block_allocator->retain(this, region);
 }

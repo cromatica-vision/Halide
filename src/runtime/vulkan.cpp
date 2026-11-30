@@ -261,7 +261,17 @@ WEAK int halide_vulkan_device_free(void *user_context, halide_buffer_t *halide_b
     // get the allocated region for the device
     MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(halide_buffer->device);
     MemoryRegion *memory_region = ctx.allocator->owner_of(user_context, device_region);
-    if (ctx.allocator && memory_region && memory_region->handle) {
+#ifdef DEBUG_RUNTIME
+    const uint64_t device_region_size = device_region->allocation.size;
+#endif
+    if (memory_region && memory_region->is_external) {
+        // Only the wrapper is Halide's; the VkBuffer stays with its owner.
+        if (device_region != memory_region) {
+            ctx.allocator->destroy_crop(user_context, device_region);
+        } else {
+            vk_destroy_external_region(memory_region);
+        }
+    } else if (ctx.allocator && memory_region && memory_region->handle) {
         if (halide_can_reuse_device_allocations(user_context)) {
             ctx.allocator->release(user_context, memory_region);
         } else {
@@ -276,7 +286,7 @@ WEAK int halide_vulkan_device_free(void *user_context, halide_buffer_t *halide_b
     debug(user_context) << "Vulkan: Released memory for device region ("
                         << "user_context: " << user_context << ", "
                         << "buffer: " << halide_buffer << ", "
-                        << "size_in_bytes: " << (uint64_t)device_region->allocation.size << ")\n";
+                        << "size_in_bytes: " << device_region_size << ")\n";
 
     uint64_t t_after = halide_current_time_ns(user_context);
     debug(user_context) << "    Time: " << (t_after - t_before) / 1.0e6 << " ms\n";
@@ -425,6 +435,9 @@ WEAK int halide_vulkan_device_malloc(void *user_context, halide_buffer_t *buf) {
         if (device_region->allocation.size >= size) {
             debug(user_context) << "Vulkan: Requested allocation for existing device memory ... using existing buffer!\n";
             return halide_error_code_success;
+        } else if (ctx.allocator->owner_of(user_context, device_region)->is_external) {
+            error(user_context) << "Vulkan: Wrapped external buffer is too small for the requested allocation!\n";
+            return halide_error_code_device_malloc_failed;
         } else {
             debug(user_context) << "Vulkan: Requested allocation of different size ... reallocating buffer!\n";
             if (halide_can_reuse_device_allocations(user_context)) {
@@ -637,7 +650,7 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
     bool to_host = false;
 
     uint64_t src_offset = copy_helper.src_begin;
-    uint64_t dst_offset = copy_helper.dst_begin + (device_region->indexing.offset * halide_buffer->type.bytes());
+    uint64_t dst_offset = copy_helper.dst_begin + vk_external_byte_offset(memory_region) + (device_region->indexing.offset * halide_buffer->type.bytes());
 
     copy_helper.src = (uint64_t)(staging_buffer);
     copy_helper.dst = (uint64_t)(device_buffer);
@@ -806,7 +819,7 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
     bool from_host = false;
     bool to_host = true;
     uint64_t copy_dst = copy_helper.dst;
-    uint64_t src_offset = copy_helper.src_begin + (device_region->indexing.offset * halide_buffer->type.bytes());
+    uint64_t src_offset = copy_helper.src_begin + vk_external_byte_offset(memory_region) + (device_region->indexing.offset * halide_buffer->type.bytes());
     uint64_t dst_offset = copy_helper.dst_begin;
 
     copy_helper.src = (uint64_t)(device_buffer);
@@ -1087,8 +1100,8 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
 
         // define the src and dst config
         uint64_t copy_dst = copy_helper.dst;
-        uint64_t src_offset = copy_helper.src_begin + (src_buffer_region->indexing.offset * src->type.bytes());
-        uint64_t dst_offset = copy_helper.dst_begin + (dst_buffer_region->indexing.offset * dst->type.bytes());
+        uint64_t src_offset = copy_helper.src_begin + vk_external_byte_offset(src_memory_region) + (src_buffer_region->indexing.offset * src->type.bytes());
+        uint64_t dst_offset = copy_helper.dst_begin + vk_external_byte_offset(dst_memory_region) + (dst_buffer_region->indexing.offset * dst->type.bytes());
 
         copy_helper.src = (uint64_t)(src_device_buffer);
         copy_helper.dst = (uint64_t)(dst_device_buffer);
@@ -1495,16 +1508,26 @@ WEAK int halide_vulkan_device_and_host_free(void *user_context, struct halide_bu
     return halide_default_device_and_host_free(user_context, buf, &vulkan_device_interface);
 }
 
-WEAK int halide_vulkan_wrap_vk_buffer(void *user_context, struct halide_buffer_t *buf, uint64_t vk_buffer) {
+WEAK int halide_vulkan_wrap_vk_buffer_with_offset(void *user_context, struct halide_buffer_t *buf, uint64_t vk_buffer, uint64_t offset) {
     halide_debug_assert(user_context, buf->device == 0);
     if (buf->device != 0) {
         error(user_context) << "Vulkan: Unable to wrap buffer ... invalid device pointer!\n";
         return halide_error_code_device_wrap_native_failed;
     }
-    buf->device = vk_buffer;
+
+    MemoryRegion *region = vk_create_external_region(reinterpret_cast<VkBuffer>(vk_buffer), (size_t)offset, buf->size_in_bytes());
+    if (region == nullptr) {
+        error(user_context) << "Vulkan: Unable to wrap buffer ... out of memory!\n";
+        return halide_error_code_out_of_memory;
+    }
+    buf->device = reinterpret_cast<uint64_t>(region);
     buf->device_interface = &vulkan_device_interface;
     buf->device_interface->impl->use_module();
     return halide_error_code_success;
+}
+
+WEAK int halide_vulkan_wrap_vk_buffer(void *user_context, struct halide_buffer_t *buf, uint64_t vk_buffer) {
+    return halide_vulkan_wrap_vk_buffer_with_offset(user_context, buf, vk_buffer, 0);
 }
 
 WEAK int halide_vulkan_detach_vk_buffer(void *user_context, halide_buffer_t *buf) {
@@ -1515,6 +1538,13 @@ WEAK int halide_vulkan_detach_vk_buffer(void *user_context, halide_buffer_t *buf
         error(user_context) << "Vulkan: Unable to detach buffer ... invalid device interface!\n";
         return halide_error_code_incompatible_device_interface;
     }
+
+    MemoryRegion *region = reinterpret_cast<MemoryRegion *>(buf->device);
+    if (!region->is_owner || !region->is_external) {
+        error(user_context) << "Vulkan: Unable to detach buffer ... buffer does not wrap an external VkBuffer!\n";
+        return halide_error_code_device_detach_native_failed;
+    }
+    vk_destroy_external_region(region);
     buf->device = 0;
     buf->device_interface->impl->release_module();
     buf->device_interface = nullptr;
@@ -1526,7 +1556,19 @@ WEAK uintptr_t halide_vulkan_get_vk_buffer(void *user_context, halide_buffer_t *
         return 0;
     }
     halide_debug_assert(user_context, buf->device_interface == &vulkan_device_interface);
-    return (uintptr_t)buf->device;
+    MemoryRegion *region = reinterpret_cast<MemoryRegion *>(buf->device);
+    MemoryRegion *owner = region->is_owner ? region : reinterpret_cast<MemoryRegion *>(region->handle);
+    return (owner->handle == nullptr) ? 0 : (uintptr_t)(*reinterpret_cast<VkBuffer *>(owner->handle));
+}
+
+WEAK uint64_t halide_vulkan_get_vk_crop_offset(void *user_context, halide_buffer_t *buf) {
+    if (buf->device == 0) {
+        return 0;
+    }
+    halide_debug_assert(user_context, buf->device_interface == &vulkan_device_interface);
+    MemoryRegion *region = reinterpret_cast<MemoryRegion *>(buf->device);
+    MemoryRegion *owner = region->is_owner ? region : reinterpret_cast<MemoryRegion *>(region->handle);
+    return vk_external_byte_offset(owner) + (uint64_t)((int64_t)region->indexing.offset * buf->type.bytes());
 }
 
 WEAK const struct halide_device_interface_t *halide_vulkan_device_interface() {

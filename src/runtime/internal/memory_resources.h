@@ -85,6 +85,7 @@ struct MemoryRegion {
     RegionIndexing indexing;      //< indexing adjustments for controlling access
     bool dedicated = false;       //< flag indicating whether allocation is one dedicated resource (or split/shared into other resources)
     bool is_owner = true;         //< flag indicating whether allocation is owned by this region, in which case handle is a native handle. Otherwise handle points to owning region of allocation.
+    bool is_external = false;     //< flag indicating whether the native handle wraps a client-owned resource; allocation.offset is then the byte offset into that resource
     MemoryProperties properties;  //< properties for the allocated region
 };
 
