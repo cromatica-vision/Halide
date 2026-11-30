@@ -1077,8 +1077,9 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
             debug(user_context) << " buffer copy from: host to: device\n";
 
             // Need to make sure all reads and writes to/from destination are complete.
+            // The staging buffer holds the copied elements in the destination's layout.
             MemoryRequest request = {0};
-            request.size = src->size_in_bytes();
+            request.size = dst->size_in_bytes();
 
             // NOTE: We may re-use this buffer so enable both src and dst
             request.properties.usage = MemoryUsage::TransferSrcDst;
@@ -1169,19 +1170,35 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
             }
         }
 
+        // The device-side copy: a staging buffer holds the copied elements in
+        // the layout of the device buffer on the other side, so the host-side
+        // copy_memory reads or writes it with that buffer's strides.
+        device_copy device_side = copy_helper;
+        if (!from_host && to_host) {
+            device_side.dst_begin = copy_helper.src_begin;
+            for (int i = 0; i < MAX_COPY_DIMS; i++) {
+                device_side.dst_stride_bytes[i] = copy_helper.src_stride_bytes[i];
+            }
+        } else if (from_host && !to_host) {
+            device_side.src_begin = copy_helper.dst_begin;
+            for (int i = 0; i < MAX_COPY_DIMS; i++) {
+                device_side.src_stride_bytes[i] = copy_helper.dst_stride_bytes[i];
+            }
+        }
+
         // define the src and dst config
         uint64_t copy_dst = copy_helper.dst;
-        uint64_t src_offset = copy_helper.src_begin + vk_external_byte_offset(src_memory_region) + (src_buffer_region->indexing.offset * src->type.bytes());
-        uint64_t dst_offset = copy_helper.dst_begin + vk_external_byte_offset(dst_memory_region) + (dst_buffer_region->indexing.offset * dst->type.bytes());
+        uint64_t src_offset = device_side.src_begin + vk_external_byte_offset(src_memory_region) + (src_buffer_region->indexing.offset * src->type.bytes());
+        uint64_t dst_offset = device_side.dst_begin + vk_external_byte_offset(dst_memory_region) + (dst_buffer_region->indexing.offset * dst->type.bytes());
 
-        copy_helper.src = (uint64_t)(src_device_buffer);
-        copy_helper.dst = (uint64_t)(dst_device_buffer);
+        device_side.src = (uint64_t)(src_device_buffer);
+        device_side.dst = (uint64_t)(dst_device_buffer);
 
         debug(user_context) << " src region=" << (void *)src_memory_region << " buffer=" << (void *)src_device_buffer << " copy_offset=" << src_offset << "\n";
         debug(user_context) << " dst region=" << (void *)dst_memory_region << " buffer=" << (void *)dst_device_buffer << " copy_offset=" << dst_offset << "\n";
 
         // enqueue the copy operation, using the allocated buffers
-        error_code = vk_do_multidimensional_copy(user_context, cmds.command_buffer, copy_helper,
+        error_code = vk_do_multidimensional_copy(user_context, cmds.command_buffer, device_side,
                                                  src_offset, dst_offset,
                                                  src->dimensions,
                                                  from_host, to_host);
