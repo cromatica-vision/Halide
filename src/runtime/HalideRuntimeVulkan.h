@@ -127,6 +127,14 @@ extern halide_vulkan_acquire_context_t halide_set_vulkan_acquire_context(halide_
 extern halide_vulkan_release_context_t halide_set_vulkan_release_context(halide_vulkan_release_context_t handler);
 // @}
 
+typedef void *(*halide_vulkan_symbol_resolver_t)(void *user_context, const char *name);
+
+/** Override how the Vulkan loader's entry points are resolved, e.g. to use
+ * the embedder's own loader or shim. A null handler restores the default,
+ * which loads the Vulkan loader library (HL_VK_LOADER_LIB, then well-known
+ * names). Returns the previous handler. */
+extern halide_vulkan_symbol_resolver_t halide_set_vulkan_symbol_resolver(halide_vulkan_symbol_resolver_t handler);
+
 /** Ensure a Halide Vulkan memory allocator exists for an externally-managed
  * Vulkan context. Intended for embedders that override
  * halide_vulkan_acquire_context()/halide_vulkan_release_context().

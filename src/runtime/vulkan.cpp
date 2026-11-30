@@ -89,6 +89,67 @@ namespace Vulkan {
 WEAK halide_vulkan_acquire_context_t acquire_context = halide_default_vulkan_acquire_context;
 WEAK halide_vulkan_release_context_t release_context = halide_default_vulkan_release_context;
 
+// The default Vulkan symbol resolver loads the Vulkan loader shared
+// library/DLL, and then gets the symbol from it.
+WEAK void *lib_vulkan = nullptr;
+
+WEAK void *default_vulkan_get_symbol(void *user_context, const char *name) {
+    // Only try to load the library if the library isn't already
+    // loaded, or we can't load the symbol from the process already.
+    void *symbol = halide_get_library_symbol(lib_vulkan, name);
+    if (symbol) {
+        return symbol;
+    }
+
+    const char *env_libname = getenv("HL_VK_LOADER_LIB");
+    if (env_libname) {
+        lib_vulkan = halide_load_library(env_libname);
+        if (lib_vulkan) {
+            debug(user_context) << "    Loaded Vulkan loader library: " << env_libname << "\n";
+        } else {
+            debug(user_context) << "    Missing Vulkan loader library: " << env_libname << "\n";
+        }
+    }
+
+    // First, attempt to find the versioned library (per the Vulkan API docs), otherwise
+    // fallback to unversioned libs, and known common paths
+    if (!lib_vulkan) {
+        const char *lib_names[] = {
+#ifdef WINDOWS
+            "vulkan-1.dll",
+#else
+            "libvulkan.so.1",
+            "libvulkan.so",
+            "libvulkan.1.dylib",
+            "libvulkan.dylib",
+            "/usr/local/lib/libvulkan.dylib",  // MacOS ldopen doesn't search here by default
+            "libMoltenVK.dylib",
+            "vulkan.framework/vulkan",  // Search for local frameworks (eg for IOS apps)
+            "MoltenVK.framework/MoltenVK"
+#endif
+        };
+        for (auto &lib_name : lib_names) {
+            lib_vulkan = halide_load_library(lib_name);
+            if (lib_vulkan) {
+                debug(user_context) << "    Loaded Vulkan loader library: " << lib_name << "\n";
+                break;
+            } else {
+                debug(user_context) << "    Missing Vulkan loader library: " << lib_name << "\n";
+            }
+        }
+    }
+
+    if (!lib_vulkan) {
+        print(user_context) << "WARNING: Could not find a Vulkan loader library!\n"
+                            << "(Try setting the env var HL_VK_LOADER_LIB to an explicit path to fix this.)\n";
+        return nullptr;
+    }
+
+    return halide_get_library_symbol(lib_vulkan, name);
+}
+
+WEAK halide_vulkan_symbol_resolver_t vulkan_symbol_resolver = default_vulkan_get_symbol;
+
 ALWAYS_INLINE int vk_load_external_context_functions(void *user_context, VkInstance instance, VkDevice device) {
     if (vkGetInstanceProcAddr == nullptr) {
         vk_load_vulkan_loader_functions(user_context);
@@ -146,6 +207,16 @@ WEAK int halide_vulkan_release_context(void *user_context, VkInstance instance, 
 WEAK halide_vulkan_release_context_t halide_set_vulkan_release_context(halide_vulkan_release_context_t handler) {
     halide_vulkan_release_context_t result = Vulkan::release_context;
     Vulkan::release_context = handler;
+    return result;
+}
+
+WEAK void *halide_vulkan_get_symbol(void *user_context, const char *name) {
+    return Vulkan::vulkan_symbol_resolver(user_context, name);
+}
+
+WEAK halide_vulkan_symbol_resolver_t halide_set_vulkan_symbol_resolver(halide_vulkan_symbol_resolver_t handler) {
+    halide_vulkan_symbol_resolver_t result = Vulkan::vulkan_symbol_resolver;
+    Vulkan::vulkan_symbol_resolver = handler ? handler : Vulkan::default_vulkan_get_symbol;
     return result;
 }
 

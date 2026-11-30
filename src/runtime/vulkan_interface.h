@@ -35,64 +35,14 @@ extern WEAK halide_device_interface_t vulkan_device_interface;
 
 // --------------------------------------------------------------------------
 
-// The default implementation of halide_vulkan_get_symbol attempts to load
-// the Vulkan loader shared library/DLL, and then get the symbol from it.
-WEAK void *lib_vulkan = nullptr;
+// halide_vulkan_get_symbol resolves Vulkan loader symbols through the resolver
+// installed with halide_set_vulkan_symbol_resolver, by default the loader
+// search in vulkan.cpp.
+extern "C" WEAK void *halide_vulkan_get_symbol(void *user_context, const char *name);
 
-extern "C" WEAK void *halide_vulkan_get_symbol(void *user_context, const char *name) {
-    // Only try to load the library if the library isn't already
-    // loaded, or we can't load the symbol from the process already.
-    void *symbol = halide_get_library_symbol(lib_vulkan, name);
-    if (symbol) {
-        return symbol;
-    }
-
-    const char *env_libname = getenv("HL_VK_LOADER_LIB");
-    if (env_libname) {
-        lib_vulkan = halide_load_library(env_libname);
-        if (lib_vulkan) {
-            debug(user_context) << "    Loaded Vulkan loader library: " << env_libname << "\n";
-        } else {
-            debug(user_context) << "    Missing Vulkan loader library: " << env_libname << "\n";
-        }
-    }
-
-    // First, attempt to find the versioned library (per the Vulkan API docs), otherwise
-    // fallback to unversioned libs, and known common paths
-    if (!lib_vulkan) {
-        const char *lib_names[] = {
-#ifdef WINDOWS
-            "vulkan-1.dll",
-#else
-            "libvulkan.so.1",
-            "libvulkan.so",
-            "libvulkan.1.dylib",
-            "libvulkan.dylib",
-            "/usr/local/lib/libvulkan.dylib",  // MacOS ldopen doesn't search here by default
-            "libMoltenVK.dylib",
-            "vulkan.framework/vulkan",  // Search for local frameworks (eg for IOS apps)
-            "MoltenVK.framework/MoltenVK"
-#endif
-        };
-        for (auto &lib_name : lib_names) {
-            lib_vulkan = halide_load_library(lib_name);
-            if (lib_vulkan) {
-                debug(user_context) << "    Loaded Vulkan loader library: " << lib_name << "\n";
-                break;
-            } else {
-                debug(user_context) << "    Missing Vulkan loader library: " << lib_name << "\n";
-            }
-        }
-    }
-
-    if (!lib_vulkan) {
-        print(user_context) << "WARNING: Could not find a Vulkan loader library!\n"
-                            << "(Try setting the env var HL_VK_LOADER_LIB to an explicit path to fix this.)\n";
-        return nullptr;
-    }
-
-    return halide_get_library_symbol(lib_vulkan, name);
-}
+// The Vulkan loader library the default resolver opened (null until then, or
+// when a custom resolver is installed).
+extern WEAK void *lib_vulkan;
 
 // Declare all the function pointers for the Vulkan API methods that will be resolved dynamically
 
