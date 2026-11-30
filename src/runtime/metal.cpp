@@ -978,19 +978,20 @@ WEAK int halide_metal_run(void *user_context,
         return halide_error_code_generic_error;
     }
 
-#ifdef DEBUG_RUNTIME
-    int64_t max_total_threads_per_threadgroup = get_max_total_threads_per_threadgroup(pipeline_state);
-    if (max_total_threads_per_threadgroup < threadsX * threadsY * threadsZ) {
+    // Invalid dispatches may complete without an error or writes in release builds.
+    // Divide the limit to avoid overflow even when all three dimensions are INT_MAX.
+    const uint64_t max_total_threads_per_threadgroup = get_max_total_threads_per_threadgroup(pipeline_state);
+    if (threadsX <= 0 || threadsY <= 0 || threadsZ <= 0 ||
+        (uint64_t)threadsX > max_total_threads_per_threadgroup / (uint64_t)threadsY / (uint64_t)threadsZ) {
         end_encoding(encoder);
         release_ns_object(pipeline_state);
-        error(user_context) << "Metal: threadsX(" << threadsX << ") * threadsY("
-                            << threadsY << ") * threadsZ(" << threadsZ
-                            << ") (" << (threadsX * threadsY * threadsZ)
-                            << ") must be <= " << max_total_threads_per_threadgroup
-                            << ". (device threadgroup size limit)\n";
-        return halide_error_code_generic_error;
+        error(user_context) << "Metal: threadgroup dimensions (" << threadsX << ", "
+                            << threadsY << ", " << threadsZ
+                            << ") must be positive and their product must be <= "
+                            << max_total_threads_per_threadgroup
+                            << ". (pipeline threadgroup size limit)\n";
+        return halide_error_code_device_run_failed;
     }
-#endif
 
     set_compute_pipeline_state(encoder, pipeline_state);
 
