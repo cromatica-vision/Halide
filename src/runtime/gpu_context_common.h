@@ -127,7 +127,7 @@ class GPUCompilationCache {
         }
 
         for (int i = 0; i < (1 << log2_compilations_size); i++) {
-            if (compilations[i].kernel_id > kInvalidId &&
+            if (compilations[i].kernel_id > kDeletedId &&
                 (all || (compilations[i].context == context)) &&
                 compilations[i].use_count == 0) {
                 debug(user_context) << "Releasing cached compilation: " << compilations[i].module_state
@@ -159,6 +159,24 @@ public:
         ScopedMutexLock lock_guard(&mutex);
 
         release_context_already_locked(user_context, all, context, f);
+    }
+
+    // Checked external-owner retirement: preserve every module if any hold
+    // remains. The caller serializes new acquisitions with owner destruction.
+    template<typename FreeModuleT>
+    HALIDE_MUST_USE_RESULT bool try_delete_context(void *user_context, ContextT context, FreeModuleT &f) {
+        ScopedMutexLock lock_guard(&mutex);
+        if (count == 0) {
+            return true;
+        }
+        for (int i = 0; i < (1 << log2_compilations_size); i++) {
+            if (compilations[i].kernel_id > kDeletedId &&
+                compilations[i].context == context && compilations[i].use_count != 0) {
+                return false;
+            }
+        }
+        release_context_already_locked(user_context, false, context, f);
+        return true;
     }
 
     template<typename FreeModuleT>
