@@ -106,6 +106,8 @@ class GPUCompilationCache {
             log2_compilations_size = size_bits;
 
             if (count > 0) {  // Mainly to catch empty initial table case
+                // insert() recounts each live entry while rehashing.
+                count = 0;
                 for (int32_t i = 0; i < old_size; i++) {
                     if (old_table[i].kernel_id != kInvalidId &&
                         old_table[i].kernel_id != kDeletedId) {
