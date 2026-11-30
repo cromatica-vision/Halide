@@ -331,14 +331,28 @@ public:
 
             string init_kernels_name = "halide_" + api_unique_name + "_initialize_kernels";
             vector<Expr> init_args = {state_ptr_var, kernel_src_buf, Expr((int)kernel_src.size())};
-            Stmt init_kernels = call_extern_and_assert(init_kernels_name, init_args);
-
             string destructor_name = "halide_" + api_unique_name + "_finalize_kernels";
-            vector<Expr> finalize_args = {Expr(destructor_name), get_state_var(api_unique_name)};
+            Expr finalizer_state = get_state_var(api_unique_name);
+            Expr hold_storage;
+            string hold_name = api_unique_name + "_kernel_hold";
+            if (i.first == DeviceAPI::Vulkan) {
+                // Invocation-local identity survives errors without reacquiring a device.
+                hold_storage = Call::make(Handle(), Call::make_struct,
+                                          {make_zero(Handle()), make_zero(Handle())}, Call::Intrinsic);
+                finalizer_state = Variable::make(Handle(), hold_name);
+                init_args.push_back(finalizer_state);
+                init_kernels_name = "halide_vulkan_initialize_kernels_with_hold";
+                destructor_name = "halide_vulkan_finalize_kernel_hold";
+            }
+            Stmt init_kernels = call_extern_and_assert(init_kernels_name, init_args);
+            vector<Expr> finalize_args = {Expr(destructor_name), finalizer_state};
             Stmt register_destructor = Evaluate::make(
                 Call::make(Handle(), Call::register_destructor, finalize_args, Call::Intrinsic));
 
             result = LetStmt::make(api_unique_name, state_ptr, Block::make({init_kernels, register_destructor, result}));
+            if (hold_storage.defined()) {
+                result = LetStmt::make(hold_name, hold_storage, result);
+            }
         }
         return result;
     }

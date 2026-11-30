@@ -52,8 +52,16 @@ extern const struct halide_device_interface_t *halide_vulkan_device_interface();
 /** These are forward declared here to allow clients to override the
  *  Halide Vulkan runtime. Do not call them. */
 // @{
-extern int halide_vulkan_initialize_kernels(void *user_context, void **state_ptr,
-                                            const char *src, int size);
+/** Invocation-local storage emitted by the matching compiler. Successful init
+ * owns one cache hold until finalize; the storage must live through finalization.
+ * Its two pointer fields match the compiler's stack-allocated make_struct. */
+struct halide_vulkan_kernel_hold {
+    void *allocator;
+    void *state;
+};
+extern int halide_vulkan_initialize_kernels_with_hold(void *user_context, void **state_ptr,
+                                                      const char *src, int size,
+                                                      struct halide_vulkan_kernel_hold *hold);
 
 extern int halide_vulkan_run(void *user_context,
                              void *state_ptr,
@@ -65,7 +73,9 @@ extern int halide_vulkan_run(void *user_context,
                              void *args[],
                              int8_t arg_is_buffer[]);
 
-extern void halide_vulkan_finalize_kernels(void *user_context, void *state_ptr);
+/** Releases only the captured cache hold; does not acquire a native context,
+ * resolve dispatch functions or allocate. Call exactly once after successful init. */
+extern void halide_vulkan_finalize_kernel_hold(void *user_context, void *hold);
 
 // @}
 

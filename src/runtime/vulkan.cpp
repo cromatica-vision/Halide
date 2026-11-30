@@ -371,7 +371,7 @@ WEAK int halide_vulkan_compute_capability(void *user_context, int *major, int *m
     return vk_find_compute_capability(user_context, major, minor);
 }
 
-WEAK int halide_vulkan_initialize_kernels(void *user_context, void **state_ptr, const char *src, int size) {
+WEAK int halide_vulkan_initialize_kernels_with_hold(void *user_context, void **state_ptr, const char *src, int size, halide_vulkan_kernel_hold *hold) {
     debug(user_context)
         << "halide_vulkan_init_kernels (user_context: " << user_context
         << ", state_ptr: " << state_ptr
@@ -397,6 +397,8 @@ WEAK int halide_vulkan_initialize_kernels(void *user_context, void **state_ptr, 
         return halide_error_code_generic_error;
     }
 
+    hold->allocator = ctx.allocator;
+    hold->state = *state_ptr;
 #ifdef DEBUG_RUNTIME
     uint64_t t_after = halide_current_time_ns(user_context);
     debug(user_context) << "    Time: " << (t_after - t_before) / 1.0e6 << " ms\n";
@@ -405,24 +407,13 @@ WEAK int halide_vulkan_initialize_kernels(void *user_context, void **state_ptr, 
     return halide_error_code_success;
 }
 
-WEAK void halide_vulkan_finalize_kernels(void *user_context, void *state_ptr) {
-    debug(user_context)
-        << "halide_vulkan_finalize_kernels (user_context: " << user_context
-        << ", state_ptr: " << state_ptr << "\n";
-
-#ifdef DEBUG_RUNTIME
-    uint64_t t_before = halide_current_time_ns(user_context);
-#endif
-
-    VulkanContext ctx(user_context);
-    if (ctx.error == halide_error_code_success) {
-        compilation_cache.release_hold(user_context, ctx.allocator, state_ptr);
-    }
-
-#ifdef DEBUG_RUNTIME
-    uint64_t t_after = halide_current_time_ns(user_context);
-    debug(user_context) << "    Time: " << (t_after - t_before) / 1.0e6 << " ms\n";
-#endif
+WEAK void halide_vulkan_finalize_kernel_hold(void *user_context, void *opaque_hold) {
+    auto *hold = static_cast<halide_vulkan_kernel_hold *>(opaque_hold);
+    // Cache mutex serializes this decrement with checked allocator retirement.
+    // No native object or mutable dispatch table is accessed during finalization.
+    compilation_cache.release_hold(user_context,
+                                   static_cast<VulkanMemoryAllocator *>(hold->allocator),
+                                   hold->state);
 }
 
 // Used to generate correct timings when tracing
