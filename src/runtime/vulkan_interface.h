@@ -56,8 +56,18 @@ extern WEAK void *lib_vulkan;
 #undef HL_USE_VULKAN_LOADER_FNS
 #undef VULKAN_FN
 
+// Only the currently loaded external pair can be reused. All dispatch mutation
+// invalidates it; callers retain the existing native context serialization.
+WEAK VkInstance external_dispatch_instance = VK_NULL_HANDLE;
+WEAK VkDevice external_dispatch_device = VK_NULL_HANDLE;
+ALWAYS_INLINE void vk_invalidate_external_dispatch() {
+    external_dispatch_instance = VK_NULL_HANDLE;
+    external_dispatch_device = VK_NULL_HANDLE;
+}
+
 // Get the function pointers to the Vulkan loader (to find all available instances)
 void WEAK vk_load_vulkan_loader_functions(void *user_context) {
+    vk_invalidate_external_dispatch();
     debug(user_context) << "    vk_load_vulkan_loader_functions (user_context: " << user_context << ")\n";
 #define VULKAN_FN(fn) fn = (PFN_##fn)halide_vulkan_get_symbol(user_context, #fn);
 #define HL_USE_VULKAN_LOADER_FNS
@@ -68,6 +78,7 @@ void WEAK vk_load_vulkan_loader_functions(void *user_context) {
 
 // Get the function pointers from the Vulkan loader for the resolved instance API methods.
 void WEAK vk_load_vulkan_instance_functions(void *user_context, VkInstance instance) {
+    vk_invalidate_external_dispatch();
     debug(user_context) << "    vk_load_vulkan_instance_functions (user_context: " << user_context << ")\n";
 #define VULKAN_FN(fn) fn = (PFN_##fn)vkGetInstanceProcAddr(instance, #fn);
 #define HL_USE_VULKAN_INSTANCE_FNS
@@ -78,6 +89,7 @@ void WEAK vk_load_vulkan_instance_functions(void *user_context, VkInstance insta
 
 // Reset the instance function pointers
 void WEAK vk_unload_vulkan_instance_functions(void *user_context) {
+    vk_invalidate_external_dispatch();
 #define VULKAN_FN(fn) fn = (PFN_##fn)(nullptr);
 #define HL_USE_VULKAN_INSTANCE_FNS
 #include "vulkan_functions.h"
@@ -87,6 +99,7 @@ void WEAK vk_unload_vulkan_instance_functions(void *user_context) {
 
 // Get the function pointers from the Vulkan instance for the resolved driver API methods.
 void WEAK vk_load_vulkan_device_functions(void *user_context, VkDevice device) {
+    vk_invalidate_external_dispatch();
     debug(user_context) << "    vk_load_vulkan_device_functions (user_context: " << user_context << ")\n";
 #define VULKAN_FN(fn) fn = (PFN_##fn)vkGetDeviceProcAddr(device, #fn);
 #define HL_USE_VULKAN_DEVICE_FNS
@@ -97,6 +110,7 @@ void WEAK vk_load_vulkan_device_functions(void *user_context, VkDevice device) {
 
 // Reset the device function pointers
 void WEAK vk_unload_vulkan_device_functions(void *user_context) {
+    vk_invalidate_external_dispatch();
 #define VULKAN_FN(fn) fn = (PFN_##fn)(nullptr);
 #define HL_USE_VULKAN_DEVICE_FNS
 #include "vulkan_functions.h"

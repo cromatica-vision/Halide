@@ -151,6 +151,9 @@ WEAK void *default_vulkan_get_symbol(void *user_context, const char *name) {
 WEAK halide_vulkan_symbol_resolver_t vulkan_symbol_resolver = default_vulkan_get_symbol;
 
 ALWAYS_INLINE int vk_load_external_context_functions(void *user_context, VkInstance instance, VkDevice device) {
+    if (external_dispatch_instance == instance && external_dispatch_device == device) {
+        return halide_error_code_success;
+    }
     if (vkGetInstanceProcAddr == nullptr) {
         vk_load_vulkan_loader_functions(user_context);
         if (vkGetInstanceProcAddr == nullptr) {
@@ -171,6 +174,8 @@ ALWAYS_INLINE int vk_load_external_context_functions(void *user_context, VkInsta
         return halide_error_code_symbol_not_found;
     }
 
+    external_dispatch_instance = instance;
+    external_dispatch_device = device;
     return halide_error_code_success;
 }
 
@@ -215,6 +220,7 @@ WEAK void *halide_vulkan_get_symbol(void *user_context, const char *name) {
 }
 
 WEAK halide_vulkan_symbol_resolver_t halide_set_vulkan_symbol_resolver(halide_vulkan_symbol_resolver_t handler) {
+    vk_invalidate_external_dispatch();
     halide_vulkan_symbol_resolver_t result = Vulkan::vulkan_symbol_resolver;
     Vulkan::vulkan_symbol_resolver = handler ? handler : Vulkan::default_vulkan_get_symbol;
     return result;
@@ -268,6 +274,7 @@ WEAK int halide_vulkan_release_memory_allocator(void *user_context,
                                                 VkInstance instance,
                                                 VkDevice device,
                                                 VkPhysicalDevice physical_device) {
+    vk_invalidate_external_dispatch();
     VulkanMemoryAllocator *runtime_allocator =
         reinterpret_cast<VulkanMemoryAllocator *>(allocator);
     if (runtime_allocator == nullptr) {
@@ -284,6 +291,8 @@ WEAK int halide_vulkan_release_memory_allocator(void *user_context,
     }
 
     int error_code = vk_load_external_context_functions(user_context, instance, device);
+    // Never retain raw dispatch identity across external owner retirement.
+    vk_invalidate_external_dispatch();
     if (error_code != halide_error_code_success) {
         return error_code;
     }
