@@ -54,6 +54,7 @@ struct VulkanShaderBinding {
     VulkanSharedMemoryAllocation *shared_memory_allocations = nullptr;
     uint32_t bindings_count = 0;
     MemoryRegion *args_region = nullptr;
+    uint64_t launch_epoch = 0;  //< the launch queue's epoch at this kernel's latest launch
 };
 
 // Compiled shader module and associated bindings
@@ -235,6 +236,7 @@ int vk_fill_command_buffer_with_dispatch_call(void *user_context,
         return halide_error_code_generic_error;
     }
 
+    vk_order_after_submitted_work(command_buffer);
     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
                             descriptor_set_index, 1, &descriptor_set, 0, nullptr);
@@ -276,6 +278,117 @@ int vk_submit_command_buffer(void *user_context, VkQueue queue, VkCommandBuffer 
         return halide_error_code_generic_error;
     }
     return halide_error_code_success;
+}
+
+// --
+
+// The kernel launches, and the clears of new device buffers, submitted to a
+// device's queue and not yet waited for. Each returns once it is submitted.
+// Its command buffer, and a kernel's pipeline, descriptor set and argument
+// block, stay in use until the queue has run it, so anything that reads a
+// result on the host, destroys a device buffer or launches the same kernel
+// again waits for the launches first.
+struct VulkanLaunchQueue {
+    static constexpr uint32_t capacity = 32;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+    VkCommandBuffer command_buffers[capacity] = {};
+    uint32_t allocated = 0;  //< command buffers allocated from the pool
+    uint32_t pending = 0;    //< launches submitted since the last wait
+    uint64_t epoch = 1;      //< advances at every wait
+};
+
+// True while a launch recorded at the given epoch may still be running.
+bool vk_launch_is_pending(VulkanMemoryAllocator *allocator, uint64_t launch_epoch) {
+    VulkanLaunchQueue *launches = reinterpret_cast<VulkanLaunchQueue *>(allocator->launch_queue);
+    return (launches != nullptr) && (launches->pending > 0) && (launches->epoch == launch_epoch);
+}
+
+// Waits until the queue has run every submitted launch and makes their
+// command buffers reusable. Returns at once when no launch is pending.
+int vk_wait_for_launches(void *user_context, VulkanMemoryAllocator *allocator) {
+    VulkanLaunchQueue *launches = (allocator != nullptr) ? reinterpret_cast<VulkanLaunchQueue *>(allocator->launch_queue) : nullptr;
+    if ((launches == nullptr) || (launches->pending == 0)) {
+        return halide_error_code_success;
+    }
+#ifdef DEBUG_RUNTIME
+    debug(user_context)
+        << " vk_wait_for_launches (user_context: " << user_context << ", "
+        << "allocator: " << (void *)allocator << ", "
+        << "pending: " << launches->pending << ")\n";
+#endif
+    VkResult result = vkQueueWaitIdle(launches->queue);
+    if (result != VK_SUCCESS) {
+        error(user_context) << "Vulkan: vkQueueWaitIdle returned " << vk_get_error_name(result) << "\n";
+        return halide_error_code_generic_error;
+    }
+    result = vkResetCommandPool(allocator->current_device(), launches->command_pool, 0);
+    if (result != VK_SUCCESS) {
+        error(user_context) << "Vulkan: vkResetCommandPool returned " << vk_get_error_name(result) << "\n";
+        return halide_error_code_generic_error;
+    }
+    launches->pending = 0;
+    launches->epoch++;
+    return halide_error_code_success;
+}
+
+// Gives the command buffer of the next launch. Waits for the submitted
+// launches when every command buffer is in use.
+int vk_acquire_launch_command_buffer(void *user_context, VulkanMemoryAllocator *allocator,
+                                     VkQueue queue, uint32_t queue_family_index,
+                                     VkCommandBuffer *command_buffer) {
+    VulkanLaunchQueue *launches = reinterpret_cast<VulkanLaunchQueue *>(allocator->launch_queue);
+    if (launches == nullptr) {
+        launches = reinterpret_cast<VulkanLaunchQueue *>(
+            vk_host_malloc(user_context, sizeof(VulkanLaunchQueue), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, allocator->callbacks()));
+        if (launches == nullptr) {
+            error(user_context) << "Vulkan: Failed to allocate the launch queue! Out of memory!\n";
+            return halide_error_code_out_of_memory;
+        }
+        *launches = VulkanLaunchQueue();
+        launches->queue = queue;
+        int error_code = vk_create_command_pool(user_context, allocator, queue_family_index, &(launches->command_pool));
+        if (error_code != halide_error_code_success) {
+            vk_host_free(user_context, launches, allocator->callbacks());
+            return error_code;
+        }
+        allocator->launch_queue = launches;
+    }
+    if (launches->pending == VulkanLaunchQueue::capacity) {
+        int error_code = vk_wait_for_launches(user_context, allocator);
+        if (error_code != halide_error_code_success) {
+            return error_code;
+        }
+    }
+    if (launches->pending == launches->allocated) {
+        int error_code = vk_create_command_buffer(user_context, allocator, launches->command_pool, &(launches->command_buffers[launches->allocated]));
+        if (error_code != halide_error_code_success) {
+            return error_code;
+        }
+        launches->allocated++;
+    }
+    *command_buffer = launches->command_buffers[launches->pending];
+    return halide_error_code_success;
+}
+
+// Records the launch just submitted on the acquired command buffer and
+// returns the epoch it belongs to.
+uint64_t vk_record_launch(VulkanMemoryAllocator *allocator) {
+    VulkanLaunchQueue *launches = reinterpret_cast<VulkanLaunchQueue *>(allocator->launch_queue);
+    launches->pending++;
+    return launches->epoch;
+}
+
+// Releases the launch queue. Its launches have been waited for.
+int vk_destroy_launch_queue(void *user_context, VulkanMemoryAllocator *allocator) {
+    VulkanLaunchQueue *launches = (allocator != nullptr) ? reinterpret_cast<VulkanLaunchQueue *>(allocator->launch_queue) : nullptr;
+    if (launches == nullptr) {
+        return halide_error_code_success;
+    }
+    int error_code = vk_destroy_command_pool(user_context, allocator, launches->command_pool);
+    vk_host_free(user_context, launches, allocator->callbacks());
+    allocator->launch_queue = nullptr;
+    return error_code;
 }
 
 // --

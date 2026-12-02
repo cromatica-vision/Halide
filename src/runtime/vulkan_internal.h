@@ -47,6 +47,14 @@ int vk_clear_device_buffer(void *user_context,
                            VkQueue command_queue,
                            VkBuffer device_buffer);
 // --------------------------------------------------------------------------
+// Launches
+// --------------------------------------------------------------------------
+
+int vk_wait_for_launches(void *user_context, VulkanMemoryAllocator *allocator);
+void vk_order_after_submitted_work(VkCommandBuffer command_buffer);
+int vk_destroy_launch_queue(void *user_context, VulkanMemoryAllocator *allocator);
+
+// --------------------------------------------------------------------------
 // Context
 // --------------------------------------------------------------------------
 

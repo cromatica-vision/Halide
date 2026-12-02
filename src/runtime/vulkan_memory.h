@@ -101,6 +101,10 @@ public:
     size_t bytes_allocated_for_regions() const;
     size_t regions_allocated() const;
 
+    // The kernel launches submitted to this device's queue and not yet waited
+    // for (a VulkanLaunchQueue, see vulkan_resources.h).
+    void *launch_queue = nullptr;
+
 private:
     static constexpr uint32_t invalid_memory_heap = uint32_t(-1);
     static constexpr uint32_t invalid_usage_flags = uint32_t(-1);
@@ -199,6 +203,7 @@ int VulkanMemoryAllocator::initialize(void *user_context,
     region_byte_count = 0;
     block_count = 0;
     block_byte_count = 0;
+    launch_queue = nullptr;
     BlockAllocator::MemoryAllocators allocators;
     allocators.system = system_allocator;
     allocators.block = {VulkanMemoryAllocator::allocate_block, VulkanMemoryAllocator::deallocate_block, VulkanMemoryAllocator::conform_block_request};
@@ -1274,6 +1279,12 @@ int VulkanMemoryAllocator::deallocate_region(void *instance_ptr, MemoryRegion *r
                    << "visibility=" << halide_memory_visibility_name(region->properties.visibility) << ")\n";
 #endif
 
+    // A submitted launch may still use the buffer about to be destroyed
+    int launch_error = vk_wait_for_launches(user_context, instance);
+    if (launch_error != halide_error_code_success) {
+        return launch_error;
+    }
+
     if (region->handle == nullptr) {
         error(user_context) << "VulkanRegionAllocator: Unable to deallocate region! Invalid handle!\n";
         return halide_error_code_internal_error;
@@ -1436,6 +1447,7 @@ VulkanMemoryAllocator *vk_create_memory_allocator(void *user_context,
 
 int vk_destroy_memory_allocator(void *user_context, VulkanMemoryAllocator *allocator) {
     if (allocator != nullptr) {
+        vk_destroy_launch_queue(user_context, allocator);
         allocator->collect(user_context);
         VulkanMemoryAllocator::destroy(user_context, allocator);
         allocator = nullptr;
@@ -1444,6 +1456,22 @@ int vk_destroy_memory_allocator(void *user_context, VulkanMemoryAllocator *alloc
 }
 
 // --------------------------------------------------------------------------
+
+// Orders the commands recorded after it behind everything submitted to the
+// queue before. Launches and clears are not waited for one by one, so the
+// writes of the earlier ones are finished and visible to the later ones only
+// through this barrier.
+void vk_order_after_submitted_work(VkCommandBuffer command_buffer) {
+    VkMemoryBarrier memory_barrier = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER,                          // struct type
+        nullptr,                                                   // pointer to struct extending this
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,  // the writes of the earlier work
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT  // every access of the later work
+    };
+    const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    vkCmdPipelineBarrier(command_buffer, stages, stages, 0, 1, &memory_barrier, 0, nullptr, 0, nullptr);
+}
 
 int vk_clear_device_buffer(void *user_context,
                            VulkanMemoryAllocator *allocator,
@@ -1475,7 +1503,9 @@ int vk_clear_device_buffer(void *user_context,
         return halide_error_code_generic_error;
     }
 
-    // fill buffer with zero values up to the size of the buffer
+    // fill buffer with zero values up to the size of the buffer, after the
+    // submitted work that may still use a reused buffer
+    vk_order_after_submitted_work(command_buffer);
     vkCmdFillBuffer(command_buffer, device_buffer, 0, VK_WHOLE_SIZE, 0);
 
     // end the command buffer
@@ -1505,13 +1535,7 @@ int vk_clear_device_buffer(void *user_context,
         return halide_error_code_generic_error;
     }
 
-    // wait for memset to finish
-    result = vkQueueWaitIdle(command_queue);
-    if (result != VK_SUCCESS) {
-        error(user_context) << "Vulkan: vkQueueWaitIdle returned " << vk_get_error_name(result) << "\n";
-        return halide_error_code_generic_error;
-    }
-
+    // The queue runs the clear before whatever is submitted after it
     return halide_error_code_success;
 }
 

@@ -301,6 +301,13 @@ WEAK int halide_vulkan_release_memory_allocator(void *user_context,
         return halide_error_code_symbol_not_found;
     }
 
+    // A submitted launch still uses its pipeline, its descriptor set and
+    // its command buffer: it ends before any of them is destroyed.
+    error_code = vk_wait_for_launches(user_context, runtime_allocator);
+    if (error_code != halide_error_code_success) {
+        return error_code;
+    }
+
     if (!compilation_cache.try_delete_context(user_context, runtime_allocator,
                                              vk_destroy_compilation_cache_entry)) {
         error(user_context) << "Vulkan: external allocator still has kernel holds; finalize before retrying release!\n";
@@ -345,7 +352,12 @@ WEAK int halide_vulkan_device_free(void *user_context, halide_buffer_t *halide_b
     const uint64_t device_region_size = device_region->allocation.size;
 #endif
     if (memory_region && memory_region->is_external) {
-        // Only the wrapper is Halide's; the VkBuffer stays with its owner.
+        // Only the wrapper is Halide's; the VkBuffer stays with its owner,
+        // who may destroy it next: the submitted launches end first.
+        int launch_error = vk_wait_for_launches(user_context, ctx.allocator);
+        if (launch_error != halide_error_code_success) {
+            return launch_error;
+        }
         if (device_region != memory_region) {
             ctx.allocator->destroy_crop(user_context, device_region);
         } else {
@@ -438,6 +450,11 @@ WEAK int halide_vulkan_device_sync(void *user_context, halide_buffer_t *) {
 #ifdef DEBUG_RUNTIME
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
+
+    int launch_error = vk_wait_for_launches(user_context, ctx.allocator);
+    if (launch_error != halide_error_code_success) {
+        return launch_error;
+    }
 
     VkResult result = vkQueueWaitIdle(ctx.queue);
     if (result != VK_SUCCESS) {
@@ -575,16 +592,21 @@ WEAK int halide_vulkan_device_malloc(void *user_context, halide_buffer_t *buf) {
         return halide_error_code_internal_error;
     }
 
-    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.allocator, ctx.queue_family_index);
-    if (cmds.error_code != halide_error_code_success) {
-        error(user_context) << "Vulkan: Failed to create command buffer and pool for context!\n";
-        return cmds.error_code;
+    // The clear is submitted like a launch: the queue runs it before
+    // whatever uses the buffer next
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    int error_code = vk_acquire_launch_command_buffer(user_context, ctx.allocator, ctx.queue, ctx.queue_family_index, &command_buffer);
+    if (error_code != halide_error_code_success) {
+        error(user_context) << "Vulkan: Failed to acquire a command buffer for the clear!\n";
+        return error_code;
     }
 
-    int error_code = vk_clear_device_buffer(user_context, ctx.allocator, cmds.command_buffer, ctx.queue, *device_buffer);
+    error_code = vk_clear_device_buffer(user_context, ctx.allocator, command_buffer, ctx.queue, *device_buffer);
     if (error_code != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to clear device buffer!\n";
+        return error_code;
     }
+    vk_record_launch(ctx.allocator);
 
 #ifdef DEBUG_RUNTIME
     debug(user_context) << "Vulkan: Reserved memory for device region ("
@@ -620,6 +642,12 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
 #ifdef DEBUG_RUNTIME
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
+
+    // The submitted launches may read or write this memory
+    int launch_error = vk_wait_for_launches(user_context, ctx.allocator);
+    if (launch_error != halide_error_code_success) {
+        return launch_error;
+    }
 
     if ((halide_buffer->host == nullptr) || (halide_buffer->device == 0)) {
         error(user_context) << "Vulkan: Missing host/device pointers for halide buffer!\n";
@@ -809,6 +837,13 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
 #ifdef DEBUG_RUNTIME
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
+
+    // The submitted launches may read or write this memory
+    int launch_error = vk_wait_for_launches(user_context, ctx.allocator);
+    if (launch_error != halide_error_code_success) {
+        return launch_error;
+    }
+
     if ((halide_buffer->host == nullptr) || (halide_buffer->device == 0)) {
         error(user_context) << "Vulkan: Missing host/device pointers for halide buffer!\n";
         return halide_error_code_internal_error;
@@ -1027,6 +1062,12 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
         MemoryRegion *staging_region = nullptr;
         MemoryRegion *src_buffer_region = nullptr;
         MemoryRegion *dst_buffer_region = nullptr;
+
+        // The submitted launches may read or write this memory
+        int launch_error = vk_wait_for_launches(user_context, ctx.allocator);
+        if (launch_error != halide_error_code_success) {
+            return launch_error;
+        }
 
         //// wait until the queue is done with the command buffer
         VkResult wait_result = vkQueueWaitIdle(ctx.queue);
@@ -1389,16 +1430,14 @@ WEAK int halide_vulkan_run(void *user_context,
     //    3a. Create the buffer for the scalar params
     //    3b. Copy args into uniform buffer
     //    3c. Update buffer bindings for descriptor set
-    // 4. Create a command buffer from the command pool
+    // 4. Take a command buffer of the launch queue
     // 5. Fill the command buffer with a dispatch call
     //    7a. Bind the compute pipeline
     //    7b. Bind the descriptor set
     //    7c. Add a dispatch to the command buffer
     //    7d. End the command buffer
     // 6. Submit the command buffer to our command queue
-    // --- The following isn't the most efficient, but it's what we do in Metal etc. ---
-    // 7. Wait until the queue is done with the command buffer
-    // 8. Cleanup all temporary objects
+    // 7. Record the launch; the wait is left to whatever needs its result
 
     // 1. Get the shader module cache entry
     VulkanCompilationCacheEntry *cache_entry = nullptr;
@@ -1474,6 +1513,14 @@ WEAK int halide_vulkan_run(void *user_context,
 
     VulkanShaderBinding *entry_point_binding = (shader_module->shader_bindings + entry_point_index);
 
+    // An earlier launch of this kernel may still use its pipeline, descriptor set and argument block
+    if (vk_launch_is_pending(ctx.allocator, entry_point_binding->launch_epoch)) {
+        error_code = vk_wait_for_launches(user_context, ctx.allocator);
+        if (error_code != halide_error_code_success) {
+            return error_code;
+        }
+    }
+
     // 2c. Setup the compute pipeline (eg override any specializations for shared mem or workgroup size)
     error_code = vk_setup_compute_pipeline(user_context, ctx.allocator, entry_point_binding, &dispatch_data, shader_module->shader_module, shader_module->pipeline_layout, &(entry_point_binding->compute_pipeline));
     if (error_code != halide_error_code_success) {
@@ -1540,16 +1587,17 @@ WEAK int halide_vulkan_run(void *user_context,
         return error_code;
     }
 
-    // 4. Create a command buffer and pool
-    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.allocator, ctx.queue_family_index);
-    if (cmds.error_code != halide_error_code_success) {
-        error(user_context) << "Vulkan: Failed to create command buffer and pool!\n";
-        return cmds.error_code;
+    // 4. Take a command buffer of the launch queue
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    error_code = vk_acquire_launch_command_buffer(user_context, ctx.allocator, ctx.queue, ctx.queue_family_index, &command_buffer);
+    if (error_code != halide_error_code_success) {
+        error(user_context) << "Vulkan: Failed to acquire a command buffer for the launch!\n";
+        return error_code;
     }
 
     // 5. Fill the command buffer
     error_code = vk_fill_command_buffer_with_dispatch_call(user_context,
-                                                           ctx.device, cmds.command_buffer,
+                                                           ctx.device, command_buffer,
                                                            entry_point_binding->compute_pipeline,
                                                            shader_module->pipeline_layout,
                                                            entry_point_binding->descriptor_set,
@@ -1561,18 +1609,15 @@ WEAK int halide_vulkan_run(void *user_context,
     }
 
     // 6. Submit the command buffer to our command queue
-    error_code = vk_submit_command_buffer(user_context, ctx.queue, cmds.command_buffer);
+    error_code = vk_submit_command_buffer(user_context, ctx.queue, command_buffer);
     if (error_code != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to fill submit command buffer!\n";
         return error_code;
     }
 
-    // 7. Wait until the queue is done with the command buffer
-    VkResult result = vkQueueWaitIdle(ctx.queue);
-    if (result != VK_SUCCESS) {
-        error(user_context) << "Vulkan: vkQueueWaitIdle returned " << vk_get_error_name(result) << "\n";
-        return halide_error_code_generic_error;
-    }
+    // 7. Record the launch. The queue runs it in submission order; whatever
+    //    needs its result waits for the launches (vk_wait_for_launches).
+    entry_point_binding->launch_epoch = vk_record_launch(ctx.allocator);
 
 #ifdef DEBUG_RUNTIME
     debug(user_context) << "halide_vulkan_run: blocks_allocated="
