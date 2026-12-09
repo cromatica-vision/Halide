@@ -382,6 +382,7 @@ protected:
         MemoryType memory_type;  // Should be GPUShared or Heap
         bool striped_over_threads;
         bool size_computed_on_host;
+        bool stored_as_int32 = false;  // Narrow integers kept as Int(32)
     };
 
     struct AllocGroup {
@@ -642,6 +643,17 @@ protected:
             }
         }
 
+        // A Vulkan shared allocation of integers narrower than 32 bits is kept
+        // as Int(32): some drivers mishandle shared arrays of narrow integers.
+        // Each store widens the value from its own type and each load narrows
+        // it back, so a kernel's shared allocations still have one element
+        // type and can be fused into one array.
+        if (device_api == DeviceAPI::Vulkan && is_gpu_shared(alloc.memory_type) &&
+            alloc.type.is_int_or_uint() && !alloc.type.is_bool() && alloc.type.bits() < 32) {
+            alloc.type = Int(32);
+            alloc.stored_as_int32 = true;
+        }
+
         // Updates the liveness by checking for all uses
         shared.emplace(op->name, &alloc);
         Stmt stmt = IRMutator::visit(op);
@@ -668,10 +680,13 @@ protected:
             SharedAllocation *alloc = it->second;
             alloc->liveness.max = barrier_stage;
             // The allocation keeps its name, so we only need to rewrite the
-            // node when the storage is striped across threads.
-            if (alloc->striped_over_threads) {
-                return Load::make(op->type, op->name, mutate_index(alloc, op->index),
-                                  op->image, op->param, mutate(op->predicate), op->alignment, op->is_streaming);
+            // node when the storage is striped across threads or kept at
+            // another type.
+            if (alloc->striped_over_threads || alloc->stored_as_int32) {
+                Type type = alloc->stored_as_int32 ? alloc->type.with_lanes(op->type.lanes()) : op->type;
+                Expr load = Load::make(type, op->name, mutate_index(alloc, op->index),
+                                       op->image, op->param, mutate(op->predicate), op->alignment, op->is_streaming);
+                return cast(op->type, load);
             }
         }
         return IRMutator::visit(op);
@@ -682,8 +697,12 @@ protected:
         if (it != shared.end()) {
             SharedAllocation *alloc = it->second;
             alloc->liveness.max = barrier_stage;
-            if (alloc->striped_over_threads) {
-                return Store::make(op->name, mutate(op->value), mutate_index(alloc, op->index),
+            if (alloc->striped_over_threads || alloc->stored_as_int32) {
+                Expr value = mutate(op->value);
+                if (alloc->stored_as_int32) {
+                    value = cast(alloc->type.with_lanes(value.type().lanes()), value);
+                }
+                return Store::make(op->name, value, mutate_index(alloc, op->index),
                                    op->param, mutate(op->predicate), op->alignment, op->is_streaming);
             }
         }
