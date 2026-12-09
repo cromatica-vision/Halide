@@ -1198,6 +1198,19 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Call *op) {
             return;
         }
 
+        // Otherwise it is a division instruction. A dividend proven not
+        // negative over a positive constant has the same quotient unsigned, and
+        // is divided as unsigned: some drivers mishandle narrowing a signed
+        // quotient.
+        auto divisor = as_const_int(op->args[1]);
+        if (op->type.is_int() && divisor && *divisor > 0 && can_prove(op->args[0] >= 0)) {
+            Type unsigned_type = op->type.with_code(halide_type_uint);
+            Expr quotient = Div::make(reinterpret(unsigned_type, op->args[0]),
+                                      make_const(unsigned_type, *divisor));
+            reinterpret(op->type, quotient).accept(this);
+            return;
+        }
+
         SpvOp op_code = SpvOpNop;
         if (op->type.is_float()) {
             op_code = SpvOpFDiv;
