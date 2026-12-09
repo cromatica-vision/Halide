@@ -170,6 +170,7 @@ protected:
         SpvId fill_vector(Type type, SpvId value_id);
         SpvId cast_type(Type target_type, Type value_type, SpvId value_id);
         SpvId convert_to_bool(Type target_type, Type value_type, SpvId value_id);
+        SpvId mask_widened_byte(Type wide_type, Type value_type, SpvId value_id);
 
         // Returns Phi node inputs.
         template<typename StmtOrExpr>
@@ -702,7 +703,7 @@ SpvId CodeGen_Vulkan_Dev::SPIRV_Emitter::cast_type(Type target_type, Type value_
             SpvId unsigned_type_id = builder.declare_type(unsigned_type);
             SpvId unsigned_value_id = builder.reserve_id(SpvResultId);
             builder.append(SpvFactory::convert(op_code, unsigned_type_id, unsigned_value_id, value_id));
-            value_id = unsigned_value_id;
+            value_id = mask_widened_byte(unsigned_type, value_type, unsigned_value_id);
         }
         result_id = builder.reserve_id(SpvResultId);
         builder.append(SpvFactory::bitcast(target_type_id, result_id, value_id));
@@ -720,7 +721,34 @@ SpvId CodeGen_Vulkan_Dev::SPIRV_Emitter::cast_type(Type target_type, Type value_
     } else {
         result_id = builder.reserve_id(SpvResultId);
         builder.append(SpvFactory::convert(op_code, target_type_id, result_id, value_id));
+        if (op_code == SpvOpUConvert) {
+            result_id = mask_widened_byte(target_type, value_type, result_id);
+        }
     }
+    return result_id;
+}
+
+SpvId CodeGen_Vulkan_Dev::SPIRV_Emitter::mask_widened_byte(Type wide_type, Type value_type, SpvId value_id) {
+    // Masks a zero-extended 8-bit unsigned value with 0xFF. The mask changes
+    // nothing where the extension is right, but some drivers extend an 8-bit
+    // value as if it were signed (the result of an 8-bit select among them),
+    // and the mask restores the zero extension.
+    if (!value_type.is_uint() || value_type.bits() != 8 || wide_type.bits() <= 8) {
+        return value_id;
+    }
+    std::vector<uint8_t> mask_data(wide_type.bytes() * wide_type.lanes(), (uint8_t)0);
+    const int mask = 0xFF;
+    if (wide_type.bits() == 16) {
+        fill_bytes_with_value<uint16_t>(&mask_data[0], wide_type.lanes(), mask);
+    } else if (wide_type.bits() == 32) {
+        fill_bytes_with_value<uint32_t>(&mask_data[0], wide_type.lanes(), mask);
+    } else {
+        internal_assert(wide_type.bits() == 64);
+        fill_bytes_with_value<uint64_t>(&mask_data[0], wide_type.lanes(), mask);
+    }
+    SpvId mask_id = builder.declare_constant(wide_type, &mask_data[0]);
+    SpvId result_id = builder.reserve_id(SpvResultId);
+    builder.append(SpvFactory::binary_op(SpvOpBitwiseAnd, builder.declare_type(wide_type), result_id, value_id, mask_id));
     return result_id;
 }
 
@@ -1514,6 +1542,7 @@ bool CodeGen_Vulkan_Dev::SPIRV_Emitter::load_from_narrow_storage(const Load *op,
         if (byte_type.bits() != wide_type.bits()) {
             extended_id = builder.reserve_id(SpvResultId);
             builder.append(SpvFactory::convert(SpvOpUConvert, wide_type_id, extended_id, unsigned_elem_id));
+            extended_id = mask_widened_byte(wide_type, byte_type, extended_id);
         }
 
         SpvId shifted_id = extended_id;
